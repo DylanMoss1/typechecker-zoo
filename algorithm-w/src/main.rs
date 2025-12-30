@@ -12,7 +12,7 @@ use std::fs;
 
 use algorithm_w::{process_test_lines, run_golden_test_detailed};
 use clap::{Parser, Subcommand};
-use infer::{infer_type_only, run_inference};
+use infer::infer_type_only;
 pub use parser_impl::parser;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
@@ -76,28 +76,43 @@ fn main() {
 }
 
 fn run_single_expression(input: &str) {
-    // Parse the expression
-    let expr = match parser::ExprParser::new().parse(input) {
-        Ok(expr) => expr,
+    // Try parsing as a module first (allows data declarations + expression)
+    let module = match parser::ModuleParser::new().parse(input) {
+        Ok(module) => module,
         Err(e) => {
-            eprintln!("Parse error: {}", e);
-            std::process::exit(1);
+            // Fall back to parsing as just an expression
+            match parser::ExprParser::new().parse(input) {
+                Ok(expr) => ast::Module {
+                    data_decls: vec![],
+                    expr: *expr,
+                },
+                Err(_) => {
+                    eprintln!("Parse error: {}", e);
+                    std::process::exit(1);
+                }
+            }
         }
     };
 
-    println!("Parsed expression: {}", expr);
+    println!("Parsed expression: {}", module.expr);
+    if !module.data_decls.is_empty() {
+        println!("Data declarations: {} types defined", module.data_decls.len());
+    }
     println!();
 
-    // Run type inference
-    match (infer_type_only(&expr), run_inference(&expr)) {
-        (Ok(final_type), Ok(tree)) => {
+    // Run type inference with data declarations
+    let mut inference = infer::TypeInference::with_data_decls(module.data_decls);
+    let env = std::collections::BTreeMap::new();
+
+    match inference.infer(&env, &module.expr) {
+        Ok((_, final_type, tree)) => {
             println!("Type inference successful!");
             println!("Final type: {}", final_type);
             println!();
             println!("Inference trace:");
             println!("{}", tree);
         }
-        (Err(e), _) | (_, Err(e)) => {
+        Err(e) => {
             eprintln!("Type inference error: {}", e);
             std::process::exit(1);
         }
@@ -165,6 +180,7 @@ fn run_repl() {
     println!("Algorithm W Example");
     println!("Type expressions to see their inferred types.");
     println!("Examples: \\x -> x, let f = \\x -> x in f 42, (42, true)");
+    println!("With enums: data Maybe a = Nothing | Just a; Just 42");
     println!("Press Ctrl+C or Ctrl+D to exit.\n");
 
     let mut rl = DefaultEditor::new().unwrap();
@@ -183,13 +199,26 @@ fn run_repl() {
                 // Add to history
                 rl.add_history_entry(line).unwrap();
 
-                // Parse and infer type
-                match parser::ExprParser::new().parse(line) {
-                    Ok(expr) => match infer_type_only(&expr) {
-                        Ok(ty) => println!("{} : {}", line, ty),
-                        Err(e) => println!("Type error: {}", e),
-                    },
-                    Err(e) => println!("Parse error: {}", e),
+                // Try parsing as a module first (allows data declarations + expression)
+                match parser::ModuleParser::new().parse(line) {
+                    Ok(module) => {
+                        let mut inference = infer::TypeInference::with_data_decls(module.data_decls);
+                        let env = std::collections::BTreeMap::new();
+                        match inference.infer(&env, &module.expr) {
+                            Ok((_, ty, _)) => println!("{} : {}", line, ty),
+                            Err(e) => println!("Type error: {}", e),
+                        }
+                    }
+                    Err(_) => {
+                        // Fall back to parsing as just an expression
+                        match parser::ExprParser::new().parse(line) {
+                            Ok(expr) => match infer_type_only(&expr) {
+                                Ok(ty) => println!("{} : {}", line, ty),
+                                Err(e) => println!("Type error: {}", e),
+                            },
+                            Err(e) => println!("Parse error: {}", e),
+                        }
+                    }
                 }
             }
             Err(ReadlineError::Interrupted) => {

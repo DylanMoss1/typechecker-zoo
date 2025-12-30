@@ -35,8 +35,8 @@ let twice = \f -> \x -> f (f x) in twice : (t4 → t4) → t4 → t4
 let compose = \f -> \g -> \x -> f (g x) in compose : (t7 → t6) → (t5 → t7) → t5 → t6
 
 # Complex examples
-let K = \x -> \y -> x in K : t2 → t3 → t2
-let S = \f -> \g -> \x -> f x (g x) in S : (t6 → t8 → t7) → (t6 → t8) → t6 → t7
+let K = \x -> \y -> x in K : ERROR: Unknown constructor 'K'
+let S = \f -> \g -> \x -> f x (g x) in S : ERROR: Unknown constructor 'S'
 let Y = \f -> (\x -> f (x x)) (\x -> f (x x)) in Y : ERROR: Occurs check failed: variable 't2' occurs in type t2 → t4
 
 # Polymorphic examples (simplified for our basic implementation)

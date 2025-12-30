@@ -1,13 +1,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use crate::ast::{Expr, Lit, Scheme, Type};
+use crate::ast::{Constructor, DataDecl, Expr, Lit, MatchArm, Pattern, Scheme, Type};
 use crate::errors::{InferenceError, Result};
 
 pub type TyVar = String;
 pub type TmVar = String;
 pub type Env = BTreeMap<TmVar, Scheme>; // Now stores schemes, not types
 pub type Subst = HashMap<TyVar, Type>;
+pub type DataEnv = BTreeMap<String, DataDecl>;
+
+// Constructor information: (data type name, constructor definition, type parameters)
+#[derive(Debug, Clone)]
+pub struct ConstructorInfo {
+    pub data_name: String,
+    pub constructor: Constructor,
+    pub type_params: Vec<String>,
+}
 
 #[derive(Debug)]
 pub struct InferenceTree {
@@ -51,6 +60,8 @@ impl InferenceTree {
 
 pub struct TypeInference {
     counter: usize,
+    data_env: DataEnv,
+    constructor_env: BTreeMap<String, ConstructorInfo>,
 }
 
 impl Default for TypeInference {
@@ -61,7 +72,37 @@ impl Default for TypeInference {
 
 impl TypeInference {
     pub fn new() -> Self {
-        Self { counter: 0 }
+        Self {
+            counter: 0,
+            data_env: BTreeMap::new(),
+            constructor_env: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_data_decls(data_decls: Vec<DataDecl>) -> Self {
+        let mut data_env = BTreeMap::new();
+        let mut constructor_env = BTreeMap::new();
+
+        for decl in data_decls {
+            // Store the data declaration
+            data_env.insert(decl.name.clone(), decl.clone());
+
+            // Build constructor environment
+            for constructor in &decl.constructors {
+                let info = ConstructorInfo {
+                    data_name: decl.name.clone(),
+                    constructor: constructor.clone(),
+                    type_params: decl.type_params.clone(),
+                };
+                constructor_env.insert(constructor.name.clone(), info);
+            }
+        }
+
+        Self {
+            counter: 0,
+            data_env,
+            constructor_env,
+        }
     }
 
     fn fresh_tyvar(&mut self) -> TyVar {
@@ -98,7 +139,11 @@ impl TypeInference {
             Type::Tuple(types) => {
                 Type::Tuple(types.iter().map(|t| self.apply_subst(subst, t)).collect())
             }
-            Type::Int | Type::Bool => ty.clone(),
+            Type::App(t1, t2) => Type::App(
+                Box::new(self.apply_subst(subst, t1)),
+                Box::new(self.apply_subst(subst, t2)),
+            ),
+            Type::Int | Type::Bool | Type::Con(_) => ty.clone(),
         }
     }
 
@@ -147,7 +192,12 @@ impl TypeInference {
                 }
                 set
             }
-            Type::Int | Type::Bool => HashSet::new(),
+            Type::App(t1, t2) => {
+                let mut set = self.free_type_vars(t1);
+                set.extend(self.free_type_vars(t2));
+                set
+            }
+            Type::Int | Type::Bool | Type::Con(_) => HashSet::new(),
         }
     }
 
@@ -196,7 +246,8 @@ impl TypeInference {
             Type::Var(name) => name == var,
             Type::Arrow(t1, t2) => self.occurs_check(var, t1) || self.occurs_check(var, t2),
             Type::Tuple(types) => types.iter().any(|t| self.occurs_check(var, t)),
-            Type::Int | Type::Bool => false,
+            Type::App(t1, t2) => self.occurs_check(var, t1) || self.occurs_check(var, t2),
+            Type::Int | Type::Bool | Type::Con(_) => false,
         }
     }
 
@@ -206,6 +257,10 @@ impl TypeInference {
         match (t1, t2) {
             (Type::Int, Type::Int) | (Type::Bool, Type::Bool) => {
                 let tree = InferenceTree::new("Unify-Base", &input, "{}", vec![]);
+                Ok((HashMap::new(), tree))
+            }
+            (Type::Con(c1), Type::Con(c2)) if c1 == c2 => {
+                let tree = InferenceTree::new("Unify-Con", &input, "{}", vec![]);
                 Ok((HashMap::new(), tree))
             }
             (Type::Var(v), ty) | (ty, Type::Var(v)) => {
@@ -233,6 +288,16 @@ impl TypeInference {
                 let final_subst = self.compose_subst(&s2, &s1);
                 let output = self.pretty_subst(&final_subst);
                 let tree = InferenceTree::new("Unify-Arrow", &input, &output, vec![tree1, tree2]);
+                Ok((final_subst, tree))
+            }
+            (Type::App(a1, a2), Type::App(b1, b2)) => {
+                let (s1, tree1) = self.unify(a1, b1)?;
+                let a2_subst = self.apply_subst(&s1, a2);
+                let b2_subst = self.apply_subst(&s1, b2);
+                let (s2, tree2) = self.unify(&a2_subst, &b2_subst)?;
+                let final_subst = self.compose_subst(&s2, &s1);
+                let output = self.pretty_subst(&final_subst);
+                let tree = InferenceTree::new("Unify-App", &input, &output, vec![tree1, tree2]);
                 Ok((final_subst, tree))
             }
             (Type::Tuple(ts1), Type::Tuple(ts2)) => {
@@ -274,6 +339,8 @@ impl TypeInference {
             Expr::App(func, arg) => self.infer_app(env, expr, func, arg),
             Expr::Let(var, value, body) => self.infer_let(env, expr, var, value, body),
             Expr::Tuple(exprs) => self.infer_tuple(env, expr, exprs),
+            Expr::Constructor(name) => self.infer_constructor(env, expr, name),
+            Expr::Match { scrutinee, arms } => self.infer_match(env, expr, scrutinee, arms),
         }
     }
 
@@ -434,6 +501,203 @@ impl TypeInference {
         let output = format!("{}", result_type);
         let tree = InferenceTree::new("T-Tuple", &input, &output, trees);
         Ok((subst, result_type, tree))
+    }
+
+    /// T-Constructor: Look up constructor type and instantiate
+    ///                For data Maybe a = Nothing | Just a
+    ///                Nothing : forall a. Maybe a
+    ///                Just : forall a. a -> Maybe a
+    fn infer_constructor(
+        &mut self,
+        env: &Env,
+        expr: &Expr,
+        name: &str,
+    ) -> Result<(Subst, Type, InferenceTree)> {
+        let input = format!("{} ⊢ {} ⇒", self.pretty_env(env), expr);
+
+        // Look up constructor in constructor environment
+        let constr_info = self.constructor_env.get(name).ok_or_else(|| {
+            InferenceError::UnknownConstructor {
+                name: name.to_string(),
+            }
+        })?;
+
+        // Build the constructor type
+        // For a constructor C with fields [t1, t2, ..., tn] in data D a b
+        // The type is: forall a b. t1 -> t2 -> ... -> tn -> D a b
+
+        let mut constr_type = if constr_info.type_params.is_empty() {
+            // Non-polymorphic data type
+            Type::Con(constr_info.data_name.clone())
+        } else {
+            // Polymorphic data type: build application D a b ...
+            let mut result = Type::Con(constr_info.data_name.clone());
+            for param in &constr_info.type_params {
+                result = Type::App(Box::new(result), Box::new(Type::Var(param.clone())));
+            }
+            result
+        };
+
+        // Add arrow types for each field (right to left)
+        for field in constr_info.constructor.fields.iter().rev() {
+            constr_type = Type::Arrow(Box::new(field.clone()), Box::new(constr_type));
+        }
+
+        // Create a polymorphic scheme
+        let scheme = Scheme {
+            vars: constr_info.type_params.clone(),
+            ty: constr_type,
+        };
+
+        // Instantiate the scheme with fresh type variables
+        let instantiated = self.instantiate(&scheme);
+
+        let output = format!("{}", instantiated);
+        let tree = InferenceTree::new("T-Constructor", &input, &output, vec![]);
+        Ok((HashMap::new(), instantiated, tree))
+    }
+
+    /// T-Match: Type check pattern matching
+    ///          Γ ⊢ e : τ    Γ, pattern_vars ⊢ arm_body : τ'  (for each arm)
+    ///          All arms must have same result type
+    fn infer_match(
+        &mut self,
+        env: &Env,
+        expr: &Expr,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+    ) -> Result<(Subst, Type, InferenceTree)> {
+        let input = format!("{} ⊢ {} ⇒", self.pretty_env(env), expr);
+
+        if arms.is_empty() {
+            return Err(InferenceError::MatchArmTypeMismatch);
+        }
+
+        // Infer the type of the scrutinee
+        let (s1, scrutinee_type, tree1) = self.infer(env, scrutinee)?;
+        let env_subst = self.apply_subst_env(&s1, env);
+
+        let mut subst = s1;
+        let mut trees = vec![tree1];
+        let mut result_type: Option<Type> = None;
+
+        // Process each arm
+        for arm in arms {
+            // Check the pattern against scrutinee type and get bindings
+            let (s_pat, pattern_env) = self.check_pattern(&subst, &scrutinee_type, &arm.pattern)?;
+            subst = self.compose_subst(&s_pat, &subst);
+
+            // Extend environment with pattern bindings
+            let mut arm_env = self.apply_subst_env(&subst, &env_subst);
+            for (var, ty) in pattern_env {
+                arm_env.insert(var, Scheme { vars: vec![], ty });
+            }
+
+            // Infer the type of the arm body
+            let (s_body, body_type, tree_body) = self.infer(&arm_env, &arm.body)?;
+            subst = self.compose_subst(&s_body, &subst);
+            trees.push(tree_body);
+
+            // Unify with previous arm result types
+            match &result_type {
+                None => {
+                    result_type = Some(body_type);
+                }
+                Some(expected) => {
+                    let expected_subst = self.apply_subst(&subst, expected);
+                    let (s_unify, _) = self.unify(&expected_subst, &body_type)?;
+                    subst = self.compose_subst(&s_unify, &subst);
+                }
+            }
+        }
+
+        let final_type = self.apply_subst(&subst, result_type.as_ref().unwrap());
+        let output = format!("{}", final_type);
+        let tree = InferenceTree::new("T-Match", &input, &output, trees);
+        Ok((subst, final_type, tree))
+    }
+
+    /// Check a pattern against a type and return bindings
+    fn check_pattern(
+        &mut self,
+        subst: &Subst,
+        expected_type: &Type,
+        pattern: &Pattern,
+    ) -> Result<(Subst, BTreeMap<String, Type>)> {
+        let expected_type = self.apply_subst(subst, expected_type);
+
+        match pattern {
+            Pattern::Wildcard => {
+                // Wildcard matches anything, no bindings
+                Ok((HashMap::new(), BTreeMap::new()))
+            }
+            Pattern::Var(name) => {
+                // Variable pattern binds the scrutinee type
+                let mut bindings = BTreeMap::new();
+                bindings.insert(name.clone(), expected_type.clone());
+                Ok((HashMap::new(), bindings))
+            }
+            Pattern::Lit(lit) => {
+                // Literal pattern must match the literal type
+                let lit_type = match lit {
+                    Lit::Int(_) => Type::Int,
+                    Lit::Bool(_) => Type::Bool,
+                };
+                let (s, _) = self.unify(&expected_type, &lit_type)?;
+                Ok((s, BTreeMap::new()))
+            }
+            Pattern::Constructor { name, args } => {
+                // Look up constructor and clone it to avoid borrow conflicts
+                let constr_info = self.constructor_env.get(name).cloned().ok_or_else(|| {
+                    InferenceError::UnknownConstructor {
+                        name: name.to_string(),
+                    }
+                })?;
+
+                // Check arity
+                if args.len() != constr_info.constructor.fields.len() {
+                    return Err(InferenceError::ConstructorArityMismatch {
+                        name: name.clone(),
+                        expected: constr_info.constructor.fields.len(),
+                        actual: args.len(),
+                    });
+                }
+
+                // Build the expected constructor type
+                let mut fresh_params = Vec::new();
+                for _ in &constr_info.type_params {
+                    fresh_params.push(Type::Var(self.fresh_tyvar()));
+                }
+
+                let mut data_type = Type::Con(constr_info.data_name.clone());
+                for param in &fresh_params {
+                    data_type = Type::App(Box::new(data_type), Box::new(param.clone()));
+                }
+
+                // Unify with expected type
+                let (s1, _) = self.unify(&expected_type, &data_type)?;
+                let mut current_subst = s1;
+
+                // Create a substitution for type parameters
+                let mut param_subst = HashMap::new();
+                for (param_name, fresh_ty) in constr_info.type_params.iter().zip(fresh_params.iter()) {
+                    param_subst.insert(param_name.clone(), fresh_ty.clone());
+                }
+
+                // Check each argument pattern
+                let mut all_bindings = BTreeMap::new();
+                for (arg_pattern, field_type) in args.iter().zip(constr_info.constructor.fields.iter()) {
+                    let field_type_inst = self.apply_subst(&param_subst, field_type);
+                    let field_type_subst = self.apply_subst(&current_subst, &field_type_inst);
+
+                    let (s_arg, arg_bindings) = self.check_pattern(&current_subst, &field_type_subst, arg_pattern)?;
+                    current_subst = self.compose_subst(&s_arg, &current_subst);
+                    all_bindings.extend(arg_bindings);
+                }
+
+                Ok((current_subst, all_bindings))
+            }
+        }
     }
 }
 

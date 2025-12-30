@@ -43,12 +43,26 @@ pub fn process_test_lines(input_content: &str) -> Vec<String> {
             continue;
         }
 
-        let result = match parser::ExprParser::new().parse(line) {
-            Ok(expr) => match infer_type_only(&expr) {
-                Ok(ty) => format!("{} : {}", line, ty),
-                Err(e) => format!("{} : ERROR: {}", line, e),
-            },
-            Err(e) => format!("{} : PARSE ERROR: {}", line, e),
+        // Try parsing as a module first (allows data declarations + expression)
+        let result = match parser::ModuleParser::new().parse(line) {
+            Ok(module) => {
+                let mut inference = infer::TypeInference::with_data_decls(module.data_decls);
+                let env = std::collections::BTreeMap::new();
+                match inference.infer(&env, &module.expr) {
+                    Ok((_, ty, _)) => format!("{} : {}", line, ty),
+                    Err(e) => format!("{} : ERROR: {}", line, e),
+                }
+            }
+            Err(_) => {
+                // Fall back to parsing as just an expression (for backwards compatibility)
+                match parser::ExprParser::new().parse(line) {
+                    Ok(expr) => match infer_type_only(&expr) {
+                        Ok(ty) => format!("{} : {}", line, ty),
+                        Err(e) => format!("{} : ERROR: {}", line, e),
+                    },
+                    Err(e) => format!("{} : PARSE ERROR: {}", line, e),
+                }
+            }
         };
 
         results.push(result);
