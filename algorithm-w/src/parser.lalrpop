@@ -1,14 +1,52 @@
-use crate::ast::{Expr, Lit, Type};
+use crate::ast::{Expr, Lit, Type, Module, DataDecl, Constructor, Pattern, MatchArm};
 
 grammar;
+
+// Parse a module with optional data declarations followed by an expression
+pub Module: Module = {
+    <decls:DataDecl*> <expr:Expr> => Module {
+        data_decls: decls,
+        expr: *expr,
+    },
+};
+
+// Parse a data declaration: data Maybe a = Nothing | Just a;
+DataDecl: DataDecl = {
+    "data" <name:UpperIdent> <params:Ident*> "=" <constrs:ConstructorList> ";" => DataDecl {
+        name,
+        type_params: params,
+        constructors: constrs,
+    },
+};
+
+// Parse a list of constructors separated by |
+ConstructorList: Vec<Constructor> = {
+    <first:ConstructorDef> <rest:("|" <ConstructorDef>)*> => {
+        let mut constrs = vec![first];
+        constrs.extend(rest);
+        constrs
+    },
+};
+
+// Parse a single constructor definition
+ConstructorDef: Constructor = {
+    <name:UpperIdent> <fields:AtomType*> => Constructor {
+        name,
+        fields: fields.into_iter().map(|t| *t).collect(),
+    },
+};
 
 pub Expr: Box<Expr> = {
     Term,
 };
 
 Term: Box<Expr> = {
-    "let" <v:Ident> "=" <e1:Expr> "in" <e2:Expr> => Box::new(Expr::Let(v, e1, e2)),
-    "\\" <v:Ident> "->" <e:Expr> => Box::new(Expr::Abs(v, e)),
+    "let" <v:AnyIdent> "=" <e1:Expr> "in" <e2:Expr> => Box::new(Expr::Let(v, e1, e2)),
+    "\\" <v:AnyIdent> "->" <e:Expr> => Box::new(Expr::Abs(v, e)),
+    "match" <e:Expr> "{" <arms:MatchArmList> "}" => Box::new(Expr::Match {
+        scrutinee: e,
+        arms,
+    }),
     App,
 };
 
@@ -17,7 +55,46 @@ App: Box<Expr> = {
     Factor,
 };
 
+// Match arm list: pattern -> expr, pattern -> expr
+MatchArmList: Vec<MatchArm> = {
+    <first:MatchArmItem> <rest:("," <MatchArmItem>)*> ","? => {
+        let mut arms = vec![first];
+        arms.extend(rest);
+        arms
+    },
+};
+
+MatchArmItem: MatchArm = {
+    <pat:Pattern> "->" <body:Expr> => MatchArm {
+        pattern: pat,
+        body: *body,
+    },
+};
+
+// Pattern matching
+Pattern: Pattern = {
+    "_" => Pattern::Wildcard,
+    <l:Lit> => Pattern::Lit(l),
+    <name:UpperIdent> <args:PatternAtom*> => Pattern::Constructor {
+        name,
+        args,
+    },
+    <v:Ident> => Pattern::Var(v),
+};
+
+PatternAtom: Pattern = {
+    "_" => Pattern::Wildcard,
+    <l:Lit> => Pattern::Lit(l),
+    <name:UpperIdent> => Pattern::Constructor {
+        name,
+        args: vec![],
+    },
+    <v:Ident> => Pattern::Var(v),
+    "(" <p:Pattern> ")" => p,
+};
+
 Factor: Box<Expr> = {
+    <c:UpperIdent> => Box::new(Expr::Constructor(c)),
     <v:Ident> => Box::new(Expr::Var(v)),
     <l:Lit> => Box::new(Expr::Lit(l)),
     "(" <e:Expr> ")" => e,
@@ -34,7 +111,17 @@ Lit: Lit = {
     "false" => Lit::Bool(false),
 };
 
-Ident: String = <s:r"[a-zA-Z_][a-zA-Z0-9_]*"> => s.to_string();
+// Lowercase identifier (for variables)
+Ident: String = <s:r"[a-z_][a-zA-Z0-9_]*"> => s.to_string();
+
+// Uppercase identifier (for constructors and type names)
+UpperIdent: String = <s:r"[A-Z][a-zA-Z0-9_]*"> => s.to_string();
+
+// Any identifier (for let bindings and lambda parameters)
+AnyIdent: String = {
+    Ident,
+    UpperIdent,
+};
 
 CommaList<T>: Vec<T> = {
     <v:(<T> ",")*> <e:T?> => match e {
@@ -47,9 +134,15 @@ CommaList<T>: Vec<T> = {
     }
 };
 
-// Types
+// Types with arrow
 pub Type: Box<Type> = {
-    <t1:AtomType> "->" <t2:Type> => Box::new(Type::Arrow(t1, t2)),
+    <t1:TypeApp> "->" <t2:Type> => Box::new(Type::Arrow(t1, t2)),
+    TypeApp,
+};
+
+// Type application (left-associative): Maybe Int, List (Maybe Int)
+TypeApp: Box<Type> = {
+    <t1:TypeApp> <t2:AtomType> => Box::new(Type::App(t1, t2)),
     AtomType,
 };
 
@@ -57,6 +150,7 @@ AtomType: Box<Type> = {
     "Int" => Box::new(Type::Int),
     "Bool" => Box::new(Type::Bool),
     <v:Ident> => Box::new(Type::Var(v)),
+    <c:UpperIdent> => Box::new(Type::Con(c)),
     "(" <t:Type> ")" => t,
     "(" <first:Type> "," <rest:CommaList<Type>> ")" => {
         let mut types = vec![*first];

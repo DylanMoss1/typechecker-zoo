@@ -1,0 +1,42 @@
+# Basic enum tests
+
+# Polymorphic Maybe enum
+data Maybe a = Nothing | Just a; Nothing : Maybe t0
+data Maybe a = Nothing | Just a; Just 42 : Maybe Int
+data Maybe a = Nothing | Just a; Just true : Maybe Bool
+
+# Pattern matching on Maybe
+data Maybe a = Nothing | Just a; match (Just 42) { Nothing -> 0, Just x -> x } : Int
+data Maybe a = Nothing | Just a; match Nothing { Nothing -> 0, Just x -> x } : Int
+
+# Polymorphic List enum
+data List a = Nil | Cons a (List a); Nil : List t0
+data List a = Nil | Cons a (List a); Cons 1 Nil : List Int
+data List a = Nil | Cons a (List a); Cons 1 (Cons 2 Nil) : List Int
+
+# Pattern matching on List
+data List a = Nil | Cons a (List a); match (Cons 1 Nil) { Nil -> 0, Cons x xs -> x } : Int
+
+# Nested pattern matching
+data List a = Nil | Cons a (List a); match (Cons 1 (Cons 2 Nil)) { Nil -> 0, Cons x (Cons y ys) -> x } : Int
+
+# Enum with tuple constructor
+data Pair a b = MkPair a b; MkPair 1 true : Pair Int Bool
+data Pair a b = MkPair a b; match (MkPair 1 true) { MkPair x y -> x } : Int
+
+# Constructor as a function (currying)
+data Maybe a = Nothing | Just a; let f = Just in f 42 : Maybe Int
+data List a = Nil | Cons a (List a); let cons = Cons in cons 1 Nil : List Int
+
+# Wildcard patterns
+data Maybe a = Nothing | Just a; match (Just 42) { _ -> 0 } : Int
+data List a = Nil | Cons a (List a); match (Cons 1 Nil) { Cons _ _ -> 42 } : Int
+
+# Multiple constructors with different arities
+data Either a b = Left a | Right b; Left 42 : Either Int t2
+data Either a b = Left a | Right b; Right true : Either t1 Bool
+data Either a b = Left a | Right b; match (Left 42) { Left x -> x, Right y -> 0 } : Int
+
+# Complex nested types
+data Tree a = Leaf a | Node (Tree a) (Tree a); Leaf 42 : Tree Int
+data Tree a = Leaf a | Node (Tree a) (Tree a); Node (Leaf 1) (Leaf 2) : Tree Int
